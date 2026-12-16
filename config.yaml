@@ -1,0 +1,35 @@
+seed: 42
+device: auto  # auto, cpu, cuda, cuda:0, ...
+
+dataset:
+  root: dataset
+  sample_rate: 16000
+  duration_seconds: 4.0
+  batch_size: 32
+  num_workers: 2
+
+model:
+  model_id: theodoredc/MusicConRec
+  revision: null  # Optional HF commit hash/tag for reproducibility
+  experiment_variant: without_chord_beat
+  with_chord_beat_subfolder: with_chord_beat/stage2_best
+  without_chord_beat_subfolder: without_chord_beat/reconstruction_best
+  trust_remote_code: true
+  audio_embedding_key: audio_embedding
+  projected_embedding_key: projected_embedding  # Verify against your checkpoint
+  embedding_dim: 128
+  normalize_embeddings: false  # Notebook's normalize argument was unused
+
+probe:
+  probe_inputs: audio  # audio, audio_projected, or both
+  hidden_dim: 64
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  epochs: 20
+  batch_size: 32
+  pitch_label_offset: 9
+  num_classes: 112
+
+results:
+  root: training_results
+  cache_features: true
