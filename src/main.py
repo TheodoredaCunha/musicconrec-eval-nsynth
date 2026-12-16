@@ -7,10 +7,17 @@ from pathlib import Path
 import yaml
 
 
+INSTRUMENT_FAMILIES = [
+    "bass", "brass", "flute", "guitar", "keyboard", "mallet",
+    "organ", "reed", "string", "synth_lead", "vocal",
+]
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path,
                         default=Path(__file__).resolve().parents[1] / "config.yaml")
+    parser.add_argument("--task", choices=["pitch", "instrument_family"])
     parser.add_argument("--probe", choices=["audio", "audio_projected", "both"])
     parser.add_argument("--variant", choices=["without_chord_beat", "with_chord_beat"])
     parser.add_argument("--epochs", type=int)
@@ -30,6 +37,15 @@ def main():
 
     config_path = args.config.resolve()
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    task = args.task or config.get("task", "pitch")
+    if task not in ("pitch", "instrument_family"):
+        raise ValueError(f"Unknown task: {task}")
+    config["task"] = task
+    if task == "instrument_family":
+        config["probe"]["num_classes"] = len(INSTRUMENT_FAMILIES)
+        config["probe"]["label_offset"] = 0
+    else:
+        config["probe"]["label_offset"] = int(config["probe"]["pitch_label_offset"])
     if args.probe is not None:
         config["probe"]["probe_inputs"] = args.probe
     if args.variant is not None:
@@ -72,12 +88,28 @@ def main():
         loader = DataLoader(dataset, batch_size=int(data["batch_size"]),
                             shuffle=False, num_workers=int(data["num_workers"]),
                             pin_memory=device.type == "cuda")
-        parts[split] = extract_split(
+        embeddings, cached_pitches = extract_split(
             backbone, loader, split, config, device,
             results_root / "feature_cache", subfolder, revision,
             need_projected="audio_projected" in modes,
             use_cache=config["results"]["cache_features"],
         )
+        # Extraction and cache rows follow dataset.keys (shuffle=False).
+        # Keep the cache format unchanged so pitch experiments are reusable.
+        if task == "instrument_family":
+            expected_pitches = torch.tensor(
+                [dataset.metadata[key]["pitch"] for key in dataset.keys],
+                dtype=torch.long,
+            )
+            if not torch.equal(cached_pitches, expected_pitches):
+                raise ValueError(f"Mismatched cache labels for {split}; rerun with --no-cache.")
+            targets = torch.tensor(
+                [dataset.metadata[key]["instrument_family"] for key in dataset.keys],
+                dtype=torch.long,
+            )
+        else:
+            targets = cached_pitches
+        parts[split] = (embeddings, targets)
     # No backbone parameters participate in probe training.
     del backbone
     if device.type == "cuda":
@@ -85,10 +117,17 @@ def main():
 
     variant = config["model"]["experiment_variant"]
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    run_dir = results_root / variant / run_id
+    run_dir = results_root / task / variant / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     run_metadata = {
+        "task": task,
+        "class_names": INSTRUMENT_FAMILIES if task == "instrument_family" else [
+            str(i) for i in range(
+                config["probe"]["label_offset"],
+                config["probe"]["label_offset"] + int(config["probe"]["num_classes"]),
+            )
+        ],
         "model_id": config["model"]["model_id"],
         "model_subfolder": subfolder,
         "model_revision": revision,

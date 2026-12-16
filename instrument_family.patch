@@ -1,0 +1,252 @@
+--- a/config.yaml
++++ b/config.yaml
+@@ -1,3 +1,4 @@
++task: pitch  # pitch or instrument_family
+ seed: 42
+ device: auto  # auto, cpu, cuda, cuda:0, ...
+ 
+--- a/src/main.py
++++ b/src/main.py
+@@ -7,10 +7,17 @@
+ import yaml
+ 
+ 
++INSTRUMENT_FAMILIES = [
++    "bass", "brass", "flute", "guitar", "keyboard", "mallet",
++    "organ", "reed", "string", "synth_lead", "vocal",
++]
++
++
+ def parse_args():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--config", type=Path,
+                         default=Path(__file__).resolve().parents[1] / "config.yaml")
++    parser.add_argument("--task", choices=["pitch", "instrument_family"])
+     parser.add_argument("--probe", choices=["audio", "audio_projected", "both"])
+     parser.add_argument("--variant", choices=["without_chord_beat", "with_chord_beat"])
+     parser.add_argument("--epochs", type=int)
+@@ -30,6 +37,15 @@
+ 
+     config_path = args.config.resolve()
+     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
++    task = args.task or config.get("task", "pitch")
++    if task not in ("pitch", "instrument_family"):
++        raise ValueError(f"Unknown task: {task}")
++    config["task"] = task
++    if task == "instrument_family":
++        config["probe"]["num_classes"] = len(INSTRUMENT_FAMILIES)
++        config["probe"]["label_offset"] = 0
++    else:
++        config["probe"]["label_offset"] = int(config["probe"]["pitch_label_offset"])
+     if args.probe is not None:
+         config["probe"]["probe_inputs"] = args.probe
+     if args.variant is not None:
+@@ -72,12 +88,28 @@
+         loader = DataLoader(dataset, batch_size=int(data["batch_size"]),
+                             shuffle=False, num_workers=int(data["num_workers"]),
+                             pin_memory=device.type == "cuda")
+-        parts[split] = extract_split(
++        embeddings, cached_pitches = extract_split(
+             backbone, loader, split, config, device,
+             results_root / "feature_cache", subfolder, revision,
+             need_projected="audio_projected" in modes,
+             use_cache=config["results"]["cache_features"],
+         )
++        # Extraction and cache rows follow dataset.keys (shuffle=False).
++        # Keep the cache format unchanged so pitch experiments are reusable.
++        if task == "instrument_family":
++            expected_pitches = torch.tensor(
++                [dataset.metadata[key]["pitch"] for key in dataset.keys],
++                dtype=torch.long,
++            )
++            if not torch.equal(cached_pitches, expected_pitches):
++                raise ValueError(f"Mismatched cache labels for {split}; rerun with --no-cache.")
++            targets = torch.tensor(
++                [dataset.metadata[key]["instrument_family"] for key in dataset.keys],
++                dtype=torch.long,
++            )
++        else:
++            targets = cached_pitches
++        parts[split] = (embeddings, targets)
+     # No backbone parameters participate in probe training.
+     del backbone
+     if device.type == "cuda":
+@@ -85,10 +117,17 @@
+ 
+     variant = config["model"]["experiment_variant"]
+     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+-    run_dir = results_root / variant / run_id
++    run_dir = results_root / task / variant / run_id
+     run_dir.mkdir(parents=True, exist_ok=False)
+     (run_dir / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+     run_metadata = {
++        "task": task,
++        "class_names": INSTRUMENT_FAMILIES if task == "instrument_family" else [
++            str(i) for i in range(
++                config["probe"]["label_offset"],
++                config["probe"]["label_offset"] + int(config["probe"]["num_classes"]),
++            )
++        ],
+         "model_id": config["model"]["model_id"],
+         "model_subfolder": subfolder,
+         "model_revision": revision,
+--- a/src/train.py
++++ b/src/train.py
+@@ -20,17 +20,17 @@
+         torch.cuda.manual_seed_all(seed)
+ 
+ 
+-def make_loader(features, pitches, config, device, shuffle=False):
++def make_loader(features, targets, config, device, shuffle=False):
+     params = config["probe"]
+-    offset = int(params["pitch_label_offset"])
++    offset = int(params.get("label_offset", params.get("pitch_label_offset", 9)))
+     classes = int(params["num_classes"])
+-    labels = pitches.long() - offset
++    labels = targets.long() - offset
+     if labels.numel() == 0:
+         raise ValueError("Cannot train or evaluate on an empty split.")
+     if labels.min().item() < 0 or labels.max().item() >= classes:
+         raise ValueError(
+-            f"Pitch range {pitches.min().item()}–{pitches.max().item()} exceeds "
+-            f"configured MIDI range {offset}–{offset + classes - 1}."
++            f"Target range {targets.min().item()}–{targets.max().item()} exceeds "
++            f"configured class range {offset}–{offset + classes - 1}."
+         )
+     return DataLoader(
+         TensorDataset(features, labels),
+@@ -124,7 +124,7 @@
+         "input_dim": probe.probe[0].in_features,
+         "hidden_dim": int(params["hidden_dim"]),
+         "num_classes": int(params["num_classes"]),
+-        "pitch_label_offset": int(params["pitch_label_offset"]),
++        "label_offset": int(params.get("label_offset", params.get("pitch_label_offset", 9))),
+         "best_epoch": best_epoch,
+         "best_valid_accuracy": best[0],
+         "best_valid_loss": -best[1],
+@@ -136,6 +136,6 @@
+         "metadata": metadata,
+     }, output_dir / "probe_best.pt")
+     metrics = save_results(output_dir, history, results, metadata,
+-                           int(params["pitch_label_offset"]), int(params["num_classes"]))
++                           int(params.get("label_offset", params.get("pitch_label_offset", 9))), int(params["num_classes"]))
+     print(f"[{mode}] test accuracy: {metrics['test_accuracy']:.2%} | Saved to {output_dir}")
+     return metrics
+--- a/src/reporting.py
++++ b/src/reporting.py
+@@ -11,6 +11,12 @@
+ 
+ 
+ def save_results(output_dir, history, test, metadata, offset, num_classes):
++    task = metadata.get("task", "pitch")
++    task_name = "Instrument family" if task == "instrument_family" else "MIDI pitch"
++    class_ids = np.arange(offset, offset + num_classes)
++    names = metadata.get("class_names", [str(i) for i in class_ids])
++    if len(names) != num_classes:
++        raise ValueError("class_names must match num_classes")
+     output_dir = Path(output_dir)
+     output_dir.mkdir(parents=True, exist_ok=True)
+     (output_dir / "history.json").write_text(
+@@ -25,7 +31,7 @@
+     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
+     for ax, metric, title, ylabel in (
+         (axes[0], "loss", "Cross-entropy loss", "Loss"),
+-        (axes[1], "accuracy", "Pitch classification accuracy", "Accuracy (%)"),
++        (axes[1], "accuracy", f"{task_name} classification accuracy", "Accuracy (%)"),
+     ):
+         scale = 100 if metric == "accuracy" else 1
+         ax.plot(epochs, [row[f"train_{metric}"] * scale for row in history], label="Train")
+@@ -42,31 +48,35 @@
+ 
+     y_true = np.asarray(test["labels"]) + offset
+     y_pred = np.asarray(test["predictions"]) + offset
+-    pitches = np.arange(offset, offset + num_classes)
+-    matrix = confusion_matrix(y_true, y_pred, labels=pitches)
++    matrix = confusion_matrix(y_true, y_pred, labels=class_ids)
+     with (output_dir / "confusion_matrix.csv").open("w", newline="", encoding="utf-8") as f:
+         writer = csv.writer(f)
+-        writer.writerow(["true_pitch/predicted_pitch", *pitches])
+-        writer.writerows([[pitch, *row] for pitch, row in zip(pitches, matrix)])
++        writer.writerow(["true/predicted", *names])
++        writer.writerows([[name, *row] for name, row in zip(names, matrix)])
+ 
+     fig, ax = plt.subplots(figsize=(10, 9), layout="constrained")
+     image = ax.imshow(matrix, cmap="Blues", interpolation="nearest")
+     ticks = np.unique(np.r_[np.arange(0, num_classes, max(1, num_classes // 12)), num_classes - 1])
+-    ax.set_xticks(ticks, pitches[ticks], rotation=45, ha="right")
+-    ax.set_yticks(ticks, pitches[ticks])
++    ax.set_xticks(ticks, [names[i] for i in ticks], rotation=45, ha="right")
++    ax.set_yticks(ticks, [names[i] for i in ticks])
+     ax.set(title="Test confusion matrix (sample counts)",
+-           xlabel="Predicted MIDI pitch", ylabel="True MIDI pitch")
++           xlabel=f"Predicted {task_name.lower()}", ylabel=f"True {task_name.lower()}")
+     fig.colorbar(image, ax=ax, label="Number of notes")
+     fig.savefig(output_dir / "confusion_matrix.png", dpi=180)
+     plt.close(fig)
+ 
+-    # Macro average over pitches present in test predictions or true labels.
+-    observed = np.union1d(y_true, y_pred)
+-    report = classification_report(y_true, y_pred, labels=observed, zero_division=0)
+-    stats = classification_report(y_true, y_pred, labels=observed,
+-                                  zero_division=0, output_dict=True)
++    # Fixed 11-class macro average for comparable instrument experiments.
++    # Preserve the existing observed-class convention for pitch.
++    report_ids = class_ids if task == "instrument_family" else np.union1d(y_true, y_pred)
++    report_names = [names[int(i) - offset] for i in report_ids]
++    macro_scope = "all configured families" if task == "instrument_family" else "observed pitches"
++    report = classification_report(y_true, y_pred, labels=report_ids,
++                                   target_names=report_names, zero_division=0)
++    stats = classification_report(y_true, y_pred, labels=report_ids,
++                                  target_names=report_names, zero_division=0, output_dict=True)
+     metrics = {
+         **metadata,
++        "macro_average_scope": macro_scope,
+         "test_loss": float(test["loss"]),
+         "test_accuracy": float(test["accuracy"]),
+         "test_macro_precision": float(stats["macro avg"]["precision"]),
+@@ -79,6 +89,7 @@
+         json.dumps(metrics, indent=2), encoding="utf-8"
+     )
+     text = (
++        f"Task: {task_name}\n"
+         f"Probe mode: {metadata['feature_mode']}\n"
+         f"Input dimension: {metadata['input_dim']}\n"
+         f"Best epoch: {metadata['best_epoch']}\n"
+@@ -88,7 +99,7 @@
+         f"Test macro F1: {metrics['test_macro_f1']:.6f}\n"
+         f"Test weighted F1: {metrics['test_weighted_f1']:.6f}\n"
+         f"Test samples: {len(y_true)}\n\n"
+-        "Classification report (MIDI pitch; macro average over observed pitches):\n"
++        f"Classification report ({task_name}; macro average over {macro_scope}):\n"
+         f"{report}\n\nRun details:\n{json.dumps(metadata, indent=2)}\n"
+     )
+     (output_dir / "metrics.txt").write_text(text, encoding="utf-8")
+--- a/tests/test_reporting.py
++++ b/tests/test_reporting.py
+@@ -31,5 +31,26 @@
+             self.assertIn("Test accuracy: 75.00%", (root / "metrics.txt").read_text())
+ 
+ 
++    def test_instrument_family_outputs(self):
++        with tempfile.TemporaryDirectory() as temp:
++            root = Path(temp)
++            history = [dict(epoch=1, train_loss=1.0, train_accuracy=0.5,
++                            valid_loss=1.0, valid_accuracy=0.75)]
++            test = dict(labels=np.array([0, 1, 2, 2]),
++                        predictions=np.array([0, 1, 1, 2]),
++                        loss=0.6, accuracy=0.75)
++            names = ["bass", "brass", "flute", "guitar", "keyboard", "mallet",
++                     "organ", "reed", "string", "synth_lead", "vocal"]
++            metadata = dict(task="instrument_family", class_names=names,
++                            feature_mode="audio", input_dim=128, best_epoch=1,
++                            best_valid_accuracy=0.75)
++            metrics = save_results(root, history, test, metadata, 0, 11)
++            self.assertEqual(metrics["test_accuracy"], 0.75)
++            self.assertEqual(metrics["macro_average_scope"], "all configured families")
++            self.assertIn("bass,brass,flute", (root / "confusion_matrix.csv").read_text())
++            self.assertIn("synth_lead", (root / "metrics.txt").read_text())
++            self.assertEqual(len((root / "confusion_matrix.csv").read_text().splitlines()), 12)
++
++
+ if __name__ == "__main__":
+     unittest.main()

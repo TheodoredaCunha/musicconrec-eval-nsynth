@@ -11,6 +11,12 @@ from sklearn.metrics import classification_report, confusion_matrix
 
 
 def save_results(output_dir, history, test, metadata, offset, num_classes):
+    task = metadata.get("task", "pitch")
+    task_name = "Instrument family" if task == "instrument_family" else "MIDI pitch"
+    class_ids = np.arange(offset, offset + num_classes)
+    names = metadata.get("class_names", [str(i) for i in class_ids])
+    if len(names) != num_classes:
+        raise ValueError("class_names must match num_classes")
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "history.json").write_text(
@@ -25,7 +31,7 @@ def save_results(output_dir, history, test, metadata, offset, num_classes):
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), layout="constrained")
     for ax, metric, title, ylabel in (
         (axes[0], "loss", "Cross-entropy loss", "Loss"),
-        (axes[1], "accuracy", "Pitch classification accuracy", "Accuracy (%)"),
+        (axes[1], "accuracy", f"{task_name} classification accuracy", "Accuracy (%)"),
     ):
         scale = 100 if metric == "accuracy" else 1
         ax.plot(epochs, [row[f"train_{metric}"] * scale for row in history], label="Train")
@@ -42,31 +48,35 @@ def save_results(output_dir, history, test, metadata, offset, num_classes):
 
     y_true = np.asarray(test["labels"]) + offset
     y_pred = np.asarray(test["predictions"]) + offset
-    pitches = np.arange(offset, offset + num_classes)
-    matrix = confusion_matrix(y_true, y_pred, labels=pitches)
+    matrix = confusion_matrix(y_true, y_pred, labels=class_ids)
     with (output_dir / "confusion_matrix.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["true_pitch/predicted_pitch", *pitches])
-        writer.writerows([[pitch, *row] for pitch, row in zip(pitches, matrix)])
+        writer.writerow(["true/predicted", *names])
+        writer.writerows([[name, *row] for name, row in zip(names, matrix)])
 
     fig, ax = plt.subplots(figsize=(10, 9), layout="constrained")
     image = ax.imshow(matrix, cmap="Blues", interpolation="nearest")
     ticks = np.unique(np.r_[np.arange(0, num_classes, max(1, num_classes // 12)), num_classes - 1])
-    ax.set_xticks(ticks, pitches[ticks], rotation=45, ha="right")
-    ax.set_yticks(ticks, pitches[ticks])
+    ax.set_xticks(ticks, [names[i] for i in ticks], rotation=45, ha="right")
+    ax.set_yticks(ticks, [names[i] for i in ticks])
     ax.set(title="Test confusion matrix (sample counts)",
-           xlabel="Predicted MIDI pitch", ylabel="True MIDI pitch")
+           xlabel=f"Predicted {task_name.lower()}", ylabel=f"True {task_name.lower()}")
     fig.colorbar(image, ax=ax, label="Number of notes")
     fig.savefig(output_dir / "confusion_matrix.png", dpi=180)
     plt.close(fig)
 
-    # Macro average over pitches present in test predictions or true labels.
-    observed = np.union1d(y_true, y_pred)
-    report = classification_report(y_true, y_pred, labels=observed, zero_division=0)
-    stats = classification_report(y_true, y_pred, labels=observed,
-                                  zero_division=0, output_dict=True)
+    # Fixed 11-class macro average for comparable instrument experiments.
+    # Preserve the existing observed-class convention for pitch.
+    report_ids = class_ids if task == "instrument_family" else np.union1d(y_true, y_pred)
+    report_names = [names[int(i) - offset] for i in report_ids]
+    macro_scope = "all configured families" if task == "instrument_family" else "observed pitches"
+    report = classification_report(y_true, y_pred, labels=report_ids,
+                                   target_names=report_names, zero_division=0)
+    stats = classification_report(y_true, y_pred, labels=report_ids,
+                                  target_names=report_names, zero_division=0, output_dict=True)
     metrics = {
         **metadata,
+        "macro_average_scope": macro_scope,
         "test_loss": float(test["loss"]),
         "test_accuracy": float(test["accuracy"]),
         "test_macro_precision": float(stats["macro avg"]["precision"]),
@@ -79,6 +89,7 @@ def save_results(output_dir, history, test, metadata, offset, num_classes):
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
     text = (
+        f"Task: {task_name}\n"
         f"Probe mode: {metadata['feature_mode']}\n"
         f"Input dimension: {metadata['input_dim']}\n"
         f"Best epoch: {metadata['best_epoch']}\n"
@@ -88,7 +99,7 @@ def save_results(output_dir, history, test, metadata, offset, num_classes):
         f"Test macro F1: {metrics['test_macro_f1']:.6f}\n"
         f"Test weighted F1: {metrics['test_weighted_f1']:.6f}\n"
         f"Test samples: {len(y_true)}\n\n"
-        "Classification report (MIDI pitch; macro average over observed pitches):\n"
+        f"Classification report ({task_name}; macro average over {macro_scope}):\n"
         f"{report}\n\nRun details:\n{json.dumps(metadata, indent=2)}\n"
     )
     (output_dir / "metrics.txt").write_text(text, encoding="utf-8")

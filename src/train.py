@@ -20,17 +20,17 @@ def set_seed(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def make_loader(features, pitches, config, device, shuffle=False):
+def make_loader(features, targets, config, device, shuffle=False):
     params = config["probe"]
-    offset = int(params["pitch_label_offset"])
+    offset = int(params.get("label_offset", params.get("pitch_label_offset", 9)))
     classes = int(params["num_classes"])
-    labels = pitches.long() - offset
+    labels = targets.long() - offset
     if labels.numel() == 0:
         raise ValueError("Cannot train or evaluate on an empty split.")
     if labels.min().item() < 0 or labels.max().item() >= classes:
         raise ValueError(
-            f"Pitch range {pitches.min().item()}–{pitches.max().item()} exceeds "
-            f"configured MIDI range {offset}–{offset + classes - 1}."
+            f"Target range {targets.min().item()}–{targets.max().item()} exceeds "
+            f"configured class range {offset}–{offset + classes - 1}."
         )
     return DataLoader(
         TensorDataset(features, labels),
@@ -124,7 +124,7 @@ def train_probe(mode, splits, config, device, output_dir, run_metadata):
         "input_dim": probe.probe[0].in_features,
         "hidden_dim": int(params["hidden_dim"]),
         "num_classes": int(params["num_classes"]),
-        "pitch_label_offset": int(params["pitch_label_offset"]),
+        "label_offset": int(params.get("label_offset", params.get("pitch_label_offset", 9))),
         "best_epoch": best_epoch,
         "best_valid_accuracy": best[0],
         "best_valid_loss": -best[1],
@@ -136,6 +136,6 @@ def train_probe(mode, splits, config, device, output_dir, run_metadata):
         "metadata": metadata,
     }, output_dir / "probe_best.pt")
     metrics = save_results(output_dir, history, results, metadata,
-                           int(params["pitch_label_offset"]), int(params["num_classes"]))
+                           int(params.get("label_offset", params.get("pitch_label_offset", 9))), int(params["num_classes"]))
     print(f"[{mode}] test accuracy: {metrics['test_accuracy']:.2%} | Saved to {output_dir}")
     return metrics
