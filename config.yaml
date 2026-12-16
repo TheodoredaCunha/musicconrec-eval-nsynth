@@ -23,7 +23,7 @@ model:
 
 probe:
   probe_inputs: audio  # audio, audio_projected, or both
-  hidden_dim: 64
+  hidden_dim: 512
   learning_rate: 0.001
   weight_decay: 0.0001
   epochs: 20

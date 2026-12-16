@@ -3,7 +3,7 @@ from torch import nn
 
 
 class PitchProbe(nn.Module):
-    def __init__(self, input_dim=128, hidden_dim=64, num_classes=112):
+    def __init__(self, input_dim=128, hidden_dim=512, num_classes=112):
         super().__init__()
         self.probe = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
