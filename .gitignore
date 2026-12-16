@@ -3,7 +3,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .env
-dataset/*
+dataset/*.tar.gz
 !dataset/.gitkeep
 !dataset/README.md
 training_results/*
